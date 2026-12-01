@@ -65,6 +65,9 @@ else:
 sys.exit(bad)
 PY
 
+echo "background-task tracking"
+/usr/bin/python3 tests/test_bg.py || fail=1
+
 echo
 if [ "$fail" -ne 0 ]; then echo "FAILED — commit aborted"; exit 1; fi
 echo "all checks passed"

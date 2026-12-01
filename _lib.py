@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -356,3 +357,91 @@ def in_session(obj, start_unix):
         return dt.timestamp() >= start_unix - 5
     except Exception:
         return True
+
+
+# --- background-task tracking -------------------------------------------------
+#
+# The transcript records background work in four shapes (shapes only; ids are
+# opaque strings):
+#   launch  user row, toolUseResult {isAsync: true, status: 'async_launched', agentId}
+#   resume  user row, toolUseResult {resumedAgentId}   (SendMessage to an agent)
+#   bash    user row, toolUseResult {backgroundTaskId}  (Bash run_in_background
+#           or a command auto-moved to the background after its timeout)
+#   workflow user row, tool_result text 'Workflow launched in background. Task ID: <id>'
+#   done    queue-operation / attachment(queued_command) / user row carrying
+#           <task-notification><task-id>…</task-id>…<status>…</status>…
+# A notification is written several times (enqueue, remove, attachment), and a
+# resumed agent notifies again on each stop, so removal is idempotent and a
+# resume simply re-adds the id. Any status other than a still-running one
+# (completed, failed, killed, stopped, ...) ends the task.
+
+BG_MARKERS = (b'async_launched', b'resumedAgentId', b'backgroundTaskId',
+              b'<task-notification>', b'Workflow launched in background')
+_BG_RUNNING = {'running', 'started', 'in_progress', 'pending', 'launched'}
+_BG_NOTE_RE = re.compile(r'<task-notification>(.*?)</task-notification>', re.S)
+_BG_ID_RE = re.compile(r'<task-id>\s*([\w-]+)\s*</task-id>')
+_BG_STATUS_RE = re.compile(r'<status>\s*([\w-]+)\s*</status>')
+_BG_WF_RE = re.compile(r'Workflow launched in background\.\s*Task ID:\s*([\w-]+)')
+
+
+def _bg_row_text(obj):
+    """Text that could hold a notification: queue content, attachment, user text blocks."""
+    t = obj.get('type')
+    if t == 'queue-operation':
+        c = obj.get('content')
+        return c if isinstance(c, str) else ''
+    if t == 'attachment':
+        try:
+            return json.dumps(obj.get('attachment'))
+        except Exception:
+            return ''
+    if t == 'user':
+        c = (obj.get('message') or {}).get('content')
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return ' '.join(b.get('text', '') for b in c
+                            if isinstance(b, dict) and b.get('type') == 'text'
+                            and isinstance(b.get('text'), str))
+    return ''
+
+
+def bg_update(bg, obj, now):
+    """Apply one transcript row to the live-task map {task_id: launch_unix}."""
+    ts = _parse_ts_unix(obj.get('timestamp', '')) if obj.get('timestamp') else 0
+    when = ts or now
+    t = obj.get('type')
+    if t == 'user':
+        tur = obj.get('toolUseResult')
+        if isinstance(tur, dict):
+            if tur.get('status') == 'async_launched' and tur.get('agentId'):
+                bg[str(tur['agentId'])] = when
+            if tur.get('resumedAgentId'):
+                bg[str(tur['resumedAgentId'])] = when
+            if tur.get('backgroundTaskId'):
+                bg[str(tur['backgroundTaskId'])] = when
+        c = (obj.get('message') or {}).get('content')
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get('type') == 'tool_result':
+                    body = b.get('content')
+                    if isinstance(body, list):
+                        body = ' '.join(x.get('text', '') for x in body if isinstance(x, dict))
+                    m = _BG_WF_RE.search(body) if isinstance(body, str) else None
+                    if m:
+                        bg[m.group(1)] = when
+    if t in ('queue-operation', 'attachment', 'user'):
+        text = _bg_row_text(obj)
+        if '<task-notification>' in text:
+            for m in _BG_NOTE_RE.finditer(text):
+                tid = _BG_ID_RE.search(m.group(1))
+                st = _BG_STATUS_RE.search(m.group(1))
+                if tid and st and st.group(1).lower() not in _BG_RUNNING:
+                    bg.pop(tid.group(1), None)
+
+
+def bg_live(bg, now, ttl_sec):
+    """Ids still considered live: launched within ttl_sec. ttl_sec <= 0 disables tracking."""
+    if ttl_sec <= 0:
+        return {}
+    return {k: v for k, v in bg.items() if now - v < ttl_sec}

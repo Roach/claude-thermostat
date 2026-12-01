@@ -84,6 +84,7 @@ TURNS_THRESH="${CLAUDE_THERMOSTAT_TURNS:-0}"                  # 0 disables
 CONTEXT_THRESH_K="${CLAUDE_THERMOSTAT_CONTEXT_K:-0}"          # 0 disables
 CACHE_HIT_THRESH="${CLAUDE_THERMOSTAT_CACHE_HIT_MIN:-0}"      # 0 disables
 COOLDOWN_TURNS="${CLAUDE_THERMOSTAT_COOLDOWN_TURNS:-10}"
+BG_TTL_MIN="${CLAUDE_THERMOSTAT_BG_TTL_MIN:-360}"             # minutes; 0 disables bg-task awareness
 # Antipattern detection: fire the moment recurring waste is visible, even
 # if the dollar setpoint isn't hit yet.
 ANTIPATTERN_DETECT="${CLAUDE_THERMOSTAT_ANTIPATTERNS:-1}"     # 1 enables
@@ -122,11 +123,11 @@ if [ -n "$mute_sid" ] && [ -f "$STATE_DIR/$mute_sid.muted" ]; then exit 0; fi
 # over a persisted rolling window of the last 30 tool calls, save state
 # atomically, and print everything the shell needs.
 #
-# Output protocol: 15 fixed lines, then zero or more antipattern reason lines.
+# Output protocol: 17 fixed lines, then zero or more antipattern reason lines.
 #   1 session_id   2 stop_hook_active(0/1)   3 session_start   4 turn_count
 #   5 last_nag_turn   6 nag_count   7 cost_cents   8 context_k   9 model
 #   10 tx_turns   11 cache_hit_pct   12 last_turn_cache_hit   13 cost_display
-#   14 ac_thresh   15 show_ac
+#   14 ac_thresh   15 show_ac   16 sonnet_x   17 bg_n (live background tasks)
 #
 # On truncation/rotation (file shrank) the tx block resets and the transcript
 # is re-scanned from byte 0, so the totals self-heal. If python dies, output
@@ -136,11 +137,12 @@ if [ -n "$mute_sid" ] && [ -f "$STATE_DIR/$mute_sid.muted" ]; then exit 0; fi
 # (macOS default) mis-parses backticks inside heredocs wrapped directly in $( ).
 analyze() {
   HOOK_JSON="$input" STATE_DIR_ARG="$STATE_DIR" \
-  COST_MODE_ARG="$COST_MODE" NOW_ARG="$now" /usr/bin/python3 - <<'PY' 2>/dev/null
+  COST_MODE_ARG="$COST_MODE" NOW_ARG="$now" BG_TTL_MIN_ARG="$BG_TTL_MIN" /usr/bin/python3 - <<'PY' 2>/dev/null
 import json, os, re, sys, time
 from collections import Counter
 sys.path.insert(0, os.environ['THERMOSTAT_LIB_DIR'])
-from _lib import is_real_user, in_session, lookup_pricing, sonnet_savings
+from _lib import (is_real_user, in_session, lookup_pricing, sonnet_savings,
+                  BG_MARKERS, bg_update, bg_live)
 
 SLEEP_RE = re.compile(r'(?<![A-Za-z_])sleep\s+(\d+)')
 WINDOW = 30      # rolling tool-call / message window for antipattern detection
@@ -158,9 +160,9 @@ def tool_key(name, inp):
 
 def emit(session_id='', active=1, ss=0, tc=0, lnt=0, nc=0, cost=0, ctx=0,
          model='unknown', turns=0, hit=0, lt_hit=0, disp='$0.00',
-         ac='default', show_ac=1, sonnet_x='', reasons=()):
+         ac='default', show_ac=1, sonnet_x='', bg_n=0, reasons=()):
     for v in (session_id, active, ss, tc, lnt, nc, cost, ctx, model,
-              turns, hit, lt_hit, disp, ac, show_ac, sonnet_x):
+              turns, hit, lt_hit, disp, ac, show_ac, sonnet_x, bg_n):
         print(v)
     for r in reasons:
         print(r)
@@ -175,6 +177,10 @@ tpath = hook.get('transcript_path') or ''
 NOW = int(os.environ.get('NOW_ARG') or time.time())
 cost_mode = os.environ.get('COST_MODE_ARG') or 'api'
 state_dir = os.environ['STATE_DIR_ARG']
+try:
+    BG_TTL = int(float(os.environ.get('BG_TTL_MIN_ARG') or 360) * 60)
+except ValueError:
+    BG_TTL = 360 * 60
 
 if not session_id or active:
     emit(session_id=session_id, active=active)
@@ -215,6 +221,7 @@ if size >= 0:
     cur_cr    = int(tx.get('cur_cr') or 0)
     cur_paid  = int(tx.get('cur_paid') or 0)
     last_ctx  = int(tx.get('last_ctx') or 0)
+    bg = {k: float(v) for k, v in (tx.get('bg') or {}).items()}   # live bg task id -> launch unix
     consumed = 0
     tail = b''
     try:
@@ -236,6 +243,8 @@ if size >= 0:
             obj = json.loads(raw.decode('utf-8', errors='replace'))
         except Exception:
             continue
+        if BG_TTL > 0 and any(mk in raw for mk in BG_MARKERS):
+            bg_update(bg, obj, NOW)   # not session-gated: TTL bounds stale entries
         t = obj.get('type')
         if t == 'user':
             if not in_session(obj, ss):
@@ -297,6 +306,7 @@ if size >= 0:
         'closed_turns': closed, 'cur_has_usage': cur_has_usage,
         'cur_model': cur_model, 'cur_cr': cur_cr, 'cur_paid': cur_paid,
         'last_ctx': last_ctx,
+        'bg': dict(sorted(bg_live(bg, NOW, BG_TTL).items(), key=lambda kv: kv[1])[-200:]),
     }
 
 # --- save state (atomic) ---
@@ -457,7 +467,8 @@ except Exception:
 _sx = sonnet_savings(primary)
 emit(session_id, 0, ss, tc, lnt, nc, cost_cents, context_k, primary,
      tx_turns, hit, lt_hit, f'${cost_cents / 100:.2f}', ac, show_ac,
-     f'{_sx:.1f}' if _sx else '', reasons)
+     f'{_sx:.1f}' if _sx else '',
+     len(bg_live(tx.get('bg') or {}, NOW, BG_TTL)), reasons)
 PY
 }
 
@@ -481,6 +492,7 @@ analysis_out="$(analyze)"
   read -r ac_thresh
   read -r show_ac
   read -r sonnet_x
+  read -r bg_n
   ap_reasons="$(cat)"
 } <<< "$analysis_out"
 
@@ -493,6 +505,7 @@ state_file="$STATE_DIR/${session_id}.json"
 
 # Default empty values so arithmetic comparisons below don't error.
 cost_cents="${cost_cents:-0}"
+bg_n="${bg_n:-0}"
 context_k="${context_k:-0}"
 tx_turns="${tx_turns:-0}"
 cache_hit_pct="${cache_hit_pct:-0}"
@@ -653,6 +666,7 @@ header="thermostat · turn ${turn_count}"
 [ "$cost_cents" -gt 0 ] && header+=" · ${cost_display}"
 [ "$context_k" -gt 0 ] && header+=" · ${context_k}K ctx"
 [ "$cache_hit_pct" -gt 0 ] && header+=" · ${cache_hit_pct}% cached"
+[ "$bg_n" -gt 0 ] && header+=" · ${bg_n} bg agents"
 if [ "$WINDOW_TOKENS_THRESH" -gt 0 ] && [ -n "$window_tokens_display" ]; then
   window_hours=$(( WINDOW_SEC / 3600 ))
   header+=" · ${window_tokens_display} tok/${window_hours}h"
@@ -663,7 +677,11 @@ fi
 # when CONTEXT_THRESH_K=0, meaning always — same gate as before).
 options=""
 if [ "${context_k:-0}" -ge "${CONTEXT_THRESH_K:-0}" ]; then
-  options+='"/compact — shrink context (best when task is ongoing)"'$'\n'
+  if [ "$bg_n" -gt 0 ]; then
+    options+='"/compact — shrink context (OK while agents run; keep agent IDs and worktree paths in the summary)"'$'\n'
+  else
+    options+='"/compact — shrink context (best when task is ongoing)"'$'\n'
+  fi
 fi
 if [ "${context_k:-0}" -ge 50 ]; then
   if [ "$AUTODELEGATE_K" -gt 0 ] && [ "${context_k:-0}" -ge "$AUTODELEGATE_K" ]; then
@@ -684,7 +702,11 @@ fi
 if [ "${context_k:-0}" -ge 50 ] && [ "${show_ac:-0}" = "1" ]; then
   options+="\"Lower autoCompactThreshold (${ac_thresh}) → 0.70 in ~/.claude/settings.json — auto-compact fires at 70% context fill\""$'\n'
 fi
-options+='"/clear — fresh start (best when pivoting tasks)"'$'\n'
+# /clear is withheld while background work is live: completion reports and
+# task notifications return to THIS conversation and /clear would lose them.
+if [ "$bg_n" -eq 0 ]; then
+  options+='"/clear — fresh start (best when pivoting tasks)"'$'\n'
+fi
 options+='"Continue"'$'\n'
 
 # Structural note shown once after the user responds on the first nag.
@@ -706,6 +728,10 @@ fi
 
 msg="🌡  ${header}"$'\n'
 msg+="${reasons}"$'\n'
+if [ "$bg_n" -gt 0 ]; then
+  msg+="⚠  ${bg_n} background agents still running. Their reports return to this session. Do not /clear or checkpoint-restart until they finish. Write a handoff now and restart after they report."$'\n'
+  msg+="Do not propose /clear or checkpoint-and-restart while background work is running."$'\n'
+fi
 msg+="Present this to the user using the ask_followup_question tool — call it directly, do not narrate first."$'\n'
 msg+=$'\n'
 msg+="Options:"$'\n'

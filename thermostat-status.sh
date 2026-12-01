@@ -24,6 +24,7 @@ if [ -f "$CONFIG_FILE" ]; then
   . "$CONFIG_FILE"
 fi
 COST_MODE="${CLAUDE_THERMOSTAT_COST_MODE:-api}"
+export CLAUDE_THERMOSTAT_BG_TTL_MIN="${CLAUDE_THERMOSTAT_BG_TTL_MIN:-360}"
 
 /usr/bin/python3 - "$STATE_DIR" "$COST_MODE" <<'PY'
 import glob, json, os, re, sys
@@ -31,7 +32,7 @@ from collections import Counter
 from datetime import datetime
 
 sys.path.insert(0, os.environ['THERMOSTAT_LIB_DIR'])
-from _lib import is_real_user, in_session, turn_cost_usd, dedupe_turn, format_token_count
+from _lib import is_real_user, in_session, turn_cost_usd, dedupe_turn, format_token_count, bg_live
 
 state_dir = sys.argv[1]
 cost_mode = sys.argv[2] if len(sys.argv) > 2 else 'api'
@@ -60,6 +61,13 @@ session_start = state.get('session_start', 0)
 turn_count    = state.get('turn_count', 0)
 last_nag_turn = state.get('last_nag_turn', 0)
 nag_count     = state.get('nag_count', 0)
+# Live background tasks as of the last Stop (same TTL as the hook).
+import time
+try:
+    _ttl = int(float(os.environ.get('CLAUDE_THERMOSTAT_BG_TTL_MIN') or 360) * 60)
+except ValueError:
+    _ttl = 360 * 60
+bg_n = len(bg_live((state.get('tx') or {}).get('bg') or {}, time.time(), _ttl))
 
 # Locate transcript.
 transcripts = glob.glob(os.path.expanduser(f'~/.claude/projects/*/{session_id}.jsonl'))
@@ -167,6 +175,8 @@ print(f"  Cost:      ${total_usd:.2f}  ({mode_label})")
 print(f"  Context:   {last_ctx_k}K tokens  (last turn)")
 print(f"  Cache hit: {cache_hit}%{(' session avg, ' + str(last_turn_cache_hit) + '% last turn') if len(turns) > 1 else ''}")
 print(f"  Model:     {primary_model}")
+if bg_n > 0:
+    print(f"  Bg tasks:  {bg_n} running  (do not /clear until they report)")
 if nag_count > 0:
     print(f"  Alerts:    {nag_count} fired  (last at turn {last_nag_turn})")
 print()

@@ -26,6 +26,10 @@ Hooks that watch Claude Code session cost and produce a post-session cooldown re
 
 All configurable via env vars (see README). Cost is the only enabled trigger by default ($50). Time, turn count, and context size all default to `0` (disabled) — they still get computed and displayed in the header, but don't fire on their own. Antipattern detection is on by default and fires regardless of cost.
 
+## Background-task awareness
+
+`_lib.bg_update` / `bg_live` track live background tasks inside the incremental parse; the set persists in `tx.bg` as `{task_id: launch_unix}` (a full re-scan rebuilds it). Launch markers: user row `toolUseResult` with `status: async_launched` + `agentId`, `resumedAgentId` (SendMessage resume), `backgroundTaskId` (Bash), and tool_result text `Workflow launched in background. Task ID: <id>`. Completion: a `<task-notification>` with `<task-id>` and any non-running `<status>`, found in `queue-operation`, `attachment` (queued_command) or user rows; duplicates are harmless because removal is idempotent. Subagent `SubagentHandback` lives in the child's own transcript, so it is not used. Expiry: `CLAUDE_THERMOSTAT_BG_TTL_MIN` (default 360, `0` disables). When N > 0 the nag (see `claude-thermostat.sh`, output line 17 `bg_n`) omits `/clear`, adds a warning and a directive, and annotates `/compact`. Tests: `tests/test_bg.py`, run from `check.sh`.
+
 ## Auto-delegation
 
 When `CLAUDE_THERMOSTAT_AUTODELEGATE_K` is set to a non-zero value, the nag message includes a directive instructing Claude to automatically route the next exploration task to a subagent when context exceeds the threshold — rather than just offering delegation as an option. `CLAUDE_THERMOSTAT_SUBAGENT_MODEL` appends a model hint to that directive (e.g. `claude-haiku-4-5-20251001` for cheaper exploration subagents).

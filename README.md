@@ -67,9 +67,14 @@ Safe to delete — recreated on next session.
 | `CLAUDE_THERMOSTAT_WINDOW_SEC` | `18000` | Rolling-window length in seconds (default 5h) |
 | `CLAUDE_THERMOSTAT_WINDOW_TOKENS` | `0` | Token setpoint across the rolling window; `0` disables. See [Subscription window](#subscription-window-approximation) |
 | `CLAUDE_THERMOSTAT_WINDOW_COUNT_CACHED` | `1` | `1` weights `cache_read` at 1.0x in the window sum; `0` excludes it |
+| `CLAUDE_THERMOSTAT_BG_TTL_MIN` | `360` | Minutes before a tracked background task (Agent `run_in_background`, resumed agent, background Bash, Workflow) is assumed finished if its completion notification was never seen. `0` disables background-task awareness. See [Background tasks](#background-tasks) |
 | `CLAUDE_THERMOSTAT_AUTODELEGATE_K` | `0` | Context threshold (K tokens) at which the nag *instructs* Claude to automatically route the next exploration task to a subagent, rather than just offering it as an option. `0` = soft suggestion only. Recommended: `150` |
 | `CLAUDE_THERMOSTAT_SUBAGENT_MODEL` | `` | Model ID passed to the auto-delegate instruction (e.g. `claude-haiku-4-5-20251001`). Empty = no model hint; Claude picks the session default. Set to a cheaper model to cut subagent cost. |
 | `CLAUDE_THERMOSTAT_CONFIG` | `~/.claude/thermostat/config.env` | Path to optional config file |
+
+### Background tasks
+
+While background agents, Workflows or background Bash tasks are running, their completion reports return to the current conversation, so `/clear` or a checkpoint-restart would lose them. The hook tracks live tasks from the transcript (launch results add them; `<task-notification>` completions, failures and kills remove them; a `SendMessage` resume re-adds the agent). When one or more are live, the alert adds `· N bg agents` to the header, drops the `/clear` option, shows a warning line, tells Claude not to propose `/clear` or checkpoint-restart, and annotates `/compact` as safe. When the count returns to 0 the alert is unchanged. `thermostat-status.sh` shows the count. Entries expire after `CLAUDE_THERMOSTAT_BG_TTL_MIN` so a missed notification cannot suppress `/clear` forever.
 
 ### Config file
 
